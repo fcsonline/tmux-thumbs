@@ -25,6 +25,53 @@ const PATTERNS: [(&'static str, &'static str); 15] = [
   ("number", r"[0-9]{4,}"),
 ];
 
+fn closing_wrapper(open: u8) -> Option<u8> {
+  match open {
+    b'(' => Some(b')'),
+    b'\'' | b'"' => Some(open),
+    _ => None,
+  }
+}
+
+fn at_url_boundary(mut rest: &str, outer: &[u8], pattern: &Regex) -> bool {
+  for &open in outer.iter().rev() {
+    match closing_wrapper(open) {
+      Some(close) if rest.as_bytes().first() == Some(&close) => rest = &rest[1..],
+      _ => break,
+    }
+  }
+
+  let rest = rest.trim_start_matches(&['.', ',', ';', ':', '!', '?'][..]);
+  match rest.as_bytes().first() {
+    None => true,
+    Some(&open) if closing_wrapper(open).is_some() => pattern.find(&rest[1..]).map_or(false, |m| m.start() == 0),
+    _ => false,
+  }
+}
+
+fn url_text<'a>(candidate: &'a str, prefix: &str, pattern: &Regex) -> &'a str {
+  let (close, outer) = match prefix.as_bytes().split_last() {
+    Some((&open, outer)) => match closing_wrapper(open) {
+      Some(close) => (close, outer),
+      None => return candidate,
+    },
+    None => return candidate,
+  };
+
+  let mut depth = 0usize;
+  for (index, byte) in candidate.bytes().enumerate() {
+    match byte {
+      b'(' if close == b')' => depth += 1,
+      b')' if depth > 0 => depth -= 1,
+      _ if byte == close && (close == b'"' || at_url_boundary(&candidate[index + 1..], outer, pattern)) => {
+        return &candidate[..index];
+      }
+      _ => {}
+    }
+  }
+  candidate
+}
+
 #[derive(Clone)]
 pub struct Match<'a> {
   pub x: i32,
@@ -110,7 +157,12 @@ impl<'a> State<'a> {
 
         if let Some(first_match) = first_match_option {
           let (name, pattern, matching) = first_match;
-          let text = matching.as_str();
+          let text = if *name == "url" {
+            let start = offset as usize + matching.start();
+            url_text(matching.as_str(), &line[..start], pattern)
+          } else {
+            matching.as_str()
+          };
 
           if let Some(captures) = pattern.captures(text) {
             let captures: Vec<(&str, usize)> = if let Some(capture) = captures.name("match") {
@@ -138,12 +190,10 @@ impl<'a> State<'a> {
                 });
               }
             }
-
-            chunk = chunk.get(matching.end()..).expect("Unknown chunk");
-            offset += matching.end() as i32;
-          } else {
-            panic!("No matching?");
           }
+          let end = matching.start() + text.len();
+          chunk = &chunk[end..];
+          offset += end as i32;
         } else {
           break;
         }
@@ -367,6 +417,45 @@ mod tests {
     assert_eq!(results.get(2).unwrap().pattern.clone(), "url");
     assert_eq!(results.get(3).unwrap().text.clone(), "ssh://github.io");
     assert_eq!(results.get(3).unwrap().pattern.clone(), "url");
+  }
+
+  fn assert_url_hints(input: &str, expected: &[&str]) {
+    let lines = vec![input];
+    let custom = Vec::new();
+    let matches = State::new(&lines, "abcd", &custom).matches(false, false);
+    let hints: Vec<_> = matches.iter().map(|m| m.text).collect();
+    assert_eq!(hints, expected, "input: {}", input);
+  }
+
+  #[test]
+  fn match_urls_with_closing_parentheses() {
+    assert_url_hints(
+      "(https://a.test).(https://b.test)",
+      &["https://a.test", "https://b.test"],
+    );
+    assert_url_hints("https://a.test/?q=)", &["https://a.test/?q=)"]);
+    assert_url_hints("(https://a.test/?q=))", &["https://a.test/?q=)"]);
+    assert_url_hints("(https://a.test/a)b/c)", &["https://a.test/a)b/c"]);
+    assert_url_hints(
+      "((https://a.test/Foo_(Bar_(Baz))))",
+      &["https://a.test/Foo_(Bar_(Baz))"],
+    );
+    assert_url_hints("https://a.test/a)b", &["https://a.test/a)b"]);
+  }
+
+  #[test]
+  fn match_quoted_urls() {
+    assert_url_hints(r#""https://a.test""#, &["https://a.test"]);
+    assert_url_hints("'https://a.test/it's'", &["https://a.test/it's"]);
+    assert_url_hints("https://a.test/it's", &["https://a.test/it's"]);
+    assert_url_hints(r#"("https://a.test")"#, &["https://a.test"]);
+    assert_url_hints(r#""(https://a.test)""#, &["https://a.test"]);
+    assert_url_hints(
+      r#"'https://a.test',"https://b.test""#,
+      &["https://a.test", "https://b.test"],
+    );
+    assert_url_hints(r#"{"url":"https://a.test","method":"GET"}"#, &["https://a.test"]);
+    assert_url_hints("'https://a.test/?q=''", &["https://a.test/?q='"]);
   }
 
   #[test]
