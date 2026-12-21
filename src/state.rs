@@ -25,6 +25,9 @@ const PATTERNS: [(&'static str, &'static str); 15] = [
   ("number", r"[0-9]{4,}"),
 ];
 
+// The characters a segment of the `path` pattern is made of
+const PATH_SEGMENT: &'static str = r".\w\-@$\[\]";
+
 #[derive(Clone)]
 pub struct Match<'a> {
   pub x: i32,
@@ -58,6 +61,7 @@ pub struct State<'a> {
   pub lines: &'a Vec<&'a str>,
   alphabet: &'a str,
   regexp: &'a Vec<&'a str>,
+  home: Option<&'a str>,
 }
 
 impl<'a> State<'a> {
@@ -66,7 +70,13 @@ impl<'a> State<'a> {
       lines,
       alphabet,
       regexp,
+      home: None,
     }
+  }
+
+  pub fn with_home(mut self, home: Option<&'a str>) -> State<'a> {
+    self.home = home;
+    self
   }
 
   pub fn matches(&self, reverse: bool, unique: bool) -> Vec<Match<'a>> {
@@ -88,8 +98,30 @@ impl<'a> State<'a> {
       .map(|tuple| (tuple.0, Regex::new(tuple.1).unwrap()))
       .collect::<Vec<_>>();
 
+    // The `path` pattern stops at a space, so a home directory that holds one
+    // gets a pattern of its own. It matches the directory as literal text and
+    // then any further segments. The last group stops the directory from
+    // matching the start of a longer name, and takes one character past the
+    // path to do it.
+    let home_patterns = self
+      .home
+      .map(|home| home.trim_end_matches('/'))
+      .filter(|home| home.starts_with('/') && home.contains(' '))
+      .and_then(|home| {
+        let pattern = format!(
+          r"(?P<match>{0}(?:/[{1}]+)*)(?:[^{1}]|$)",
+          regex::escape(home),
+          PATH_SEGMENT
+        );
+
+        Regex::new(&pattern).ok()
+      })
+      .map(|pattern| ("home", pattern))
+      .into_iter()
+      .collect::<Vec<_>>();
+
     // This order determines the priority of pattern matching
-    let all_patterns = [exclude_patterns, custom_patterns, patterns].concat();
+    let all_patterns = [exclude_patterns, custom_patterns, home_patterns, patterns].concat();
 
     for (index, line) in self.lines.iter().enumerate() {
       let mut chunk: &str = line;
@@ -99,9 +131,19 @@ impl<'a> State<'a> {
         // For this line we search which patterns match, all of them.
         let submatches = all_patterns
           .iter()
-          .filter_map(|tuple| match tuple.1.find_iter(chunk).nth(0) {
-            Some(m) => Some((tuple.0, tuple.1.clone(), m)),
-            None => None,
+          .filter_map(|tuple| {
+            // For the home pattern only the `match` group counts, so the
+            // character after the path stays in the chunk
+            let found = if tuple.0 == "home" {
+              tuple.1.captures(chunk).and_then(|captures| captures.name("match"))
+            } else {
+              tuple.1.find_iter(chunk).nth(0)
+            };
+
+            match found {
+              Some(m) => Some((tuple.0, tuple.1.clone(), m)),
+              None => None,
+            }
           })
           .collect::<Vec<_>>();
 
@@ -467,5 +509,131 @@ mod tests {
     );
     assert_eq!(results.get(7).unwrap().text.clone(), "8888");
     assert_eq!(results.get(8).unwrap().text.clone(), "https://crates.io/23456/fd70b569");
+  }
+
+  #[test]
+  fn home_space_path() {
+    let lines = split("Lorem /home/first last/.config/app/file.md lorem");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/first last"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results.get(0).unwrap().text, "/home/first last/.config/app/file.md");
+  }
+
+  #[test]
+  fn home_space_bare() {
+    let lines = split("cd /home/first last");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/first last"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results.get(0).unwrap().text, "/home/first last");
+  }
+
+  #[test]
+  fn home_space_twice() {
+    let lines = split("/home/first last/a.md /home/first last/b.md");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/first last"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.get(0).unwrap().text, "/home/first last/a.md");
+    assert_eq!(results.get(1).unwrap().text, "/home/first last/b.md");
+  }
+
+  #[test]
+  fn home_space_boundary() {
+    let lines = split("/home/first lastname/file.md\n/home/first last-name/file.md\n/home/first last.bak/file.md");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/first last"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 6);
+    assert_eq!(results.get(0).unwrap().text, "/home/first");
+    assert_eq!(results.get(1).unwrap().text, "lastname/file.md");
+    assert_eq!(results.get(2).unwrap().text, "/home/first");
+    assert_eq!(results.get(3).unwrap().text, "last-name/file.md");
+    assert_eq!(results.get(4).unwrap().text, "/home/first");
+    assert_eq!(results.get(5).unwrap().text, "last.bak/file.md");
+  }
+
+  #[test]
+  fn home_space_inner() {
+    let lines = split("/var/backup/home/first last/file.md");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/first last"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.get(0).unwrap().text, "/var/backup/home/first");
+    assert_eq!(results.get(1).unwrap().text, "last/file.md");
+  }
+
+  #[test]
+  fn home_space_literal() {
+    let lines = split("/home/aXb c/file.md\n/home/a.b c/file.md");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/a.b c"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 3);
+    assert_eq!(results.get(0).unwrap().text, "/home/aXb");
+    assert_eq!(results.get(1).unwrap().text, "c/file.md");
+    assert_eq!(results.get(2).unwrap().text, "/home/a.b c/file.md");
+  }
+
+  #[test]
+  fn home_space_trailing_slash() {
+    let lines = split("Lorem /home/first last/.config/app/file.md lorem");
+    let custom = [].to_vec();
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/first last/"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results.get(0).unwrap().text, "/home/first last/.config/app/file.md");
+  }
+
+  #[test]
+  fn home_space_none() {
+    let custom = [].to_vec();
+
+    for home in [None, Some("")].iter() {
+      let lines = split("/home/first last/file.md");
+      let results = State::new(&lines, "abcd", &custom)
+        .with_home(*home)
+        .matches(false, false);
+
+      assert_eq!(results.len(), 2);
+      assert_eq!(results.get(0).unwrap().text, "/home/first");
+      assert_eq!(results.get(1).unwrap().text, "last/file.md");
+    }
+
+    let lines = split("my home/file.md");
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("my home"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results.get(0).unwrap().text, "home/file.md");
+
+    let lines = split("/home/user/a b/c.md");
+    let results = State::new(&lines, "abcd", &custom)
+      .with_home(Some("/home/user"))
+      .matches(false, false);
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.get(0).unwrap().text, "/home/user/a");
+    assert_eq!(results.get(1).unwrap().text, "b/c.md");
   }
 }
