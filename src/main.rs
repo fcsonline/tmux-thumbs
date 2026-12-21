@@ -172,7 +172,10 @@ fn main() {
 
   let lines = output.split('\n').collect::<Vec<&str>>();
 
-  let mut state = state::State::new(&lines, alphabet, &regexp);
+  // An unset or non-UTF-8 HOME counts as no home
+  let home = std::env::var("HOME").ok();
+
+  let mut state = state::State::new(&lines, alphabet, &regexp).with_home(home.as_deref());
 
   let selected = {
     let mut viewbox = view::View::new(

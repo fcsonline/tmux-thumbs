@@ -10,10 +10,10 @@ TMUX_THUMBS_BINARY="${RELEASE_DIR}/tmux-thumbs"
 VERSION=$(grep 'version =' "${CURRENT_DIR}/Cargo.toml" | grep -o "\".*\"" | sed 's/"//g')
 
 if [ ! -f "$THUMBS_BINARY" ]; then
-  tmux split-window "cd ${CURRENT_DIR} && bash ./tmux-thumbs-install.sh"
+  tmux split-window "cd '${CURRENT_DIR}' && bash ./tmux-thumbs-install.sh"
   exit
-elif [[ $(${THUMBS_BINARY} --version) != "thumbs ${VERSION}"  ]]; then
-  tmux split-window "cd ${CURRENT_DIR} && bash ./tmux-thumbs-install.sh update"
+elif [[ $("${THUMBS_BINARY}" --version) != "thumbs ${VERSION}"  ]]; then
+  tmux split-window "cd '${CURRENT_DIR}' && bash ./tmux-thumbs-install.sh update"
   exit
 fi
 
